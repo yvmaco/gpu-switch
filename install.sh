@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # install.sh: install gpu-switch and its tray icon.
 #
-#   sudo ./install.sh [--no-password] [--refuse-on-battery] [--dgpu SLOT --port PORT] [--igpu ADDR]
+#   sudo ./install.sh [--no-password] [--refuse-on-battery] [--auto-off SECONDS]
+#                      [--dgpu SLOT --port PORT] [--igpu ADDR]
 #
 #   --no-password        let "wheel" members switch without typing a password
 #   --refuse-on-battery  "gpu-switch on" needs --force while on battery
 #   --dgpu / --port      NVIDIA slot (e.g. 0000:01:00) and the PCIe port above
 #                        it (e.g. 0000:00:1c.0). Detected when the GPU is visible.
 #   --igpu               integrated GPU's PCI address (e.g. 0000:00:02.0)
+#   --auto-off SECONDS   tray: when the charger is pulled with the GPU on, warn
+#                        and switch it off after SECONDS (default 30, 0 = never)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 
-NOPASS=no REFUSE=no DGPU_SLOT="" DGPU_PORT="" IGPU=""
+NOPASS=no REFUSE=no AUTO_OFF=30 DGPU_SLOT="" DGPU_PORT="" IGPU=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-password) NOPASS=yes ;;
@@ -21,6 +24,7 @@ while [ $# -gt 0 ]; do
     --dgpu) DGPU_SLOT=$2; shift ;;
     --port) DGPU_PORT=$2; shift ;;
     --igpu) IGPU=$2; shift ;;
+    --auto-off) AUTO_OFF=$2; shift ;;
     *) echo "unknown option $1" >&2; exit 1 ;;
   esac
   shift
@@ -59,11 +63,13 @@ echo "NVIDIA GPU: $DGPU_SLOT (port $DGPU_PORT); integrated GPU: $IGPU"
 
 install -Dm755 bin/gpu-switch       /usr/local/bin/gpu-switch
 install -Dm755 tray/gpu-switch-tray /usr/local/bin/gpu-switch-tray
+case "$AUTO_OFF" in ''|*[!0-9]*) echo "--auto-off needs a number of seconds" >&2; exit 1 ;; esac
 cat > /etc/gpu-switch.conf <<EOF
 # gpu-switch configuration (written by install.sh)
 DGPU_SLOT=$DGPU_SLOT
 DGPU_PORT=$DGPU_PORT
 REFUSE_ON_BATTERY=$REFUSE
+AUTO_OFF_SECONDS=$AUTO_OFF
 EOF
 sed -e "s/@DGPU_SLOT@/$DGPU_SLOT/g" -e "s/@IGPU@/$IGPU/g" system/00-gpu-switch.rules.in \
   > /etc/udev/rules.d/00-gpu-switch.rules

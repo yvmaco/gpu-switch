@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """gpu-switch-tray: a system tray icon that shows whether the NVIDIA GPU is
-on or off, and switches it from the menu. It calls the gpu-switch command for
-everything, so the tray and the command line always agree."""
+on or off, and switches it. It calls the gpu-switch command for everything, so
+the tray and the command line always agree.
+
+- Right-click: menu with the state and a switch.
+- Left-click: a notification with the state and a button to switch.
+- Charger pulled while the GPU is on: a notification counts down
+  AUTO_OFF_SECONDS (default 30, from /etc/gpu-switch.conf) and then switches
+  the GPU off, unless the charger comes back or you press "Keep it on".
+"""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 
-from PyQt6.QtCore import QProcess, QRectF, Qt, QTimer
+from PyQt6.QtCore import QLockFile, QProcess, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 POLL_MS = 3000
+CONF = "/etc/gpu-switch.conf"
 GPU_SWITCH = shutil.which("gpu-switch") or "/usr/local/bin/gpu-switch"
+NOTIFY_SEND = shutil.which("notify-send")
+APP_NAME = "GPU switch"
 
 COLOURS = {
     "on": "#76b900",       # NVIDIA green: GPU powered and driver loaded
@@ -22,6 +33,19 @@ COLOURS = {
     "busy": "#3daee9",     # blue: switching
     "error": "#da4453",    # red: gpu-switch failed or missing
 }
+LABELS = {"on": "On", "off": "Off", "partial": "Partly on", "busy": "Switching..."}
+
+
+def read_conf(key: str, default: str) -> str:
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return default
 
 
 def make_icon(state: str) -> QIcon:
@@ -55,32 +79,87 @@ def make_icon(state: str) -> QIcon:
     return icon
 
 
+class Notification:
+    """One desktop notification through notify-send, with optional buttons.
+    on_action(key) is called with the button pressed, or "" if it closed.
+    Falls back to the tray's own balloon if notify-send is missing."""
+
+    def __init__(self, tray: QSystemTrayIcon):
+        self.tray = tray
+        self.proc: QProcess | None = None
+        self.nid: str | None = None
+        self.on_action = None
+        self.buf = ""
+
+    def show(self, title, body, actions=None, timeout_ms=8000, urgency="normal", on_action=None):
+        if not NOTIFY_SEND:
+            self.tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, timeout_ms)
+            return
+        self.close_process()
+        args = ["-a", APP_NAME, "-i", "video-display", "-u", urgency, "-t", str(timeout_ms), "-p"]
+        if self.nid:
+            args.append(f"--replace-id={self.nid}")
+        for key, label in (actions or {}).items():
+            args.append(f"--action={key}={label}")
+        if actions:
+            args.append("-w")
+        args += [title, body]
+        self.on_action = on_action
+        self.buf = ""
+        self.proc = QProcess()
+        self.proc.readyReadStandardOutput.connect(self._read)
+        self.proc.finished.connect(self._finished)
+        self.proc.start(NOTIFY_SEND, args)
+
+    def _read(self):
+        self.buf += bytes(self.proc.readAllStandardOutput()).decode(errors="replace")
+
+    def _finished(self, *_):
+        lines = [l.strip() for l in self.buf.splitlines() if l.strip()]
+        if lines and lines[0].isdigit():
+            self.nid = lines.pop(0)
+        action = lines[0] if lines else ""
+        cb, self.on_action, self.proc = self.on_action, None, None
+        if cb:
+            cb(action)
+
+    def close_process(self):
+        if self.proc is not None:
+            self.proc.finished.disconnect()
+            self.proc.kill()
+            self.proc.waitForFinished(500)
+            self.proc = None
+            self.on_action = None
+
+
 class Tray:
     def __init__(self, app: QApplication):
         self.app = app
         self.icons = {s: make_icon(s) for s in COLOURS}
         self.status: dict = {}
         self.proc: QProcess | None = None
+        self.prev_ac: bool | None = None
+        try:
+            self.auto_off_s = max(0, int(read_conf("AUTO_OFF_SECONDS", "30")))
+        except ValueError:
+            self.auto_off_s = 30
+        self.countdown = QTimer()
+        self.countdown.setSingleShot(True)
+        self.countdown.timeout.connect(self.auto_off_now)
 
         self.tray = QSystemTrayIcon(self.icons["busy"])
+        self.note = Notification(self.tray)       # status and results
+        self.warn = Notification(self.tray)       # the battery countdown
+
         self.menu = QMenu()
-        self.title = QAction("NVIDIA GPU")
-        self.title.setEnabled(False)
-        self.detail = QAction("")
-        self.detail.setEnabled(False)
-        self.switch = QAction("Switch")
-        self.switch.triggered.connect(self.toggle)
-        self.force = QAction("Switch (stop programs using it)")
-        self.force.triggered.connect(lambda: self.toggle(force=True))
-        quit_action = QAction("Quit tray icon")
-        quit_action.triggered.connect(app.quit)
-        for a in (self.title, self.detail):
-            self.menu.addAction(a)
+        self.actions = []  # keep references, or Qt drops them
+        self.title = self._action("NVIDIA GPU", enabled=False)
+        self.detail = self._action("", enabled=False)
         self.menu.addSeparator()
-        self.menu.addAction(self.switch)
-        self.menu.addAction(self.force)
+        self.switch = self._action("Switch", self.toggle)
+        self.force = self._action("Switch (stop programs using it)", lambda: self.toggle(force=True))
         self.menu.addSeparator()
-        self.menu.addAction(quit_action)
+        self._action("Quit tray icon", app.quit)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.on_click)
         self.tray.show()
@@ -90,6 +169,16 @@ class Tray:
         self.timer.start(POLL_MS)
         self.refresh()
 
+    def _action(self, text, slot=None, enabled=True):
+        a = QAction(text)
+        a.setEnabled(enabled)
+        if slot:
+            a.triggered.connect(lambda _checked=False: slot())
+        self.menu.addAction(a)
+        self.actions.append(a)
+        return a
+
+    # --- state ---------------------------------------------------------
     def refresh(self):
         if self.proc is not None:
             return
@@ -102,6 +191,8 @@ class Tray:
             self.status = {"error": str(e)}
             state = "error"
         self.show_state(state)
+        if state != "error":
+            self.watch_power(state, bool(self.status.get("on_ac")))
 
     def show_state(self, state: str):
         s = self.status
@@ -113,26 +204,70 @@ class Tray:
             self.force.setVisible(False)
             self.tray.setToolTip(text)
             return
-        label = {"on": "On", "off": "Off", "partial": "Partly on", "busy": "Switching..."}[state]
         holders = s.get("holders") or []
         power = "AC" if s.get("on_ac") else "battery"
-        self.title.setText(f"NVIDIA GPU: {label}")
+        self.title.setText(f"NVIDIA GPU: {LABELS[state]}")
         self.detail.setText(f"Port power {s.get('port_power', '?')}, on {power}"
                             + (f", used by {', '.join(holders)}" if holders else ""))
         self.switch.setText("Turn NVIDIA GPU off" if state != "off" else "Turn NVIDIA GPU on")
         self.switch.setEnabled(state != "busy")
         self.force.setVisible(state != "off" and bool(holders))
         self.force.setEnabled(state != "busy")
-        self.tray.setToolTip(f"NVIDIA GPU: {label} ({s.get('port_power', '?')})")
+        self.tray.setToolTip(f"NVIDIA GPU: {LABELS[state]} ({s.get('port_power', '?')})")
 
+    # --- charger pulled: count down, then switch off ---------------------
+    def watch_power(self, state: str, on_ac: bool):
+        was_ac, self.prev_ac = self.prev_ac, on_ac
+        if was_ac is None or self.auto_off_s == 0:
+            return
+        if was_ac and not on_ac and state != "off" and not self.countdown.isActive():
+            holders = self.status.get("holders") or []
+            body = (f"Turning the NVIDIA GPU off in {self.auto_off_s} s unless the charger is plugged back in."
+                    + (f" Programs using it will be stopped: {', '.join(holders)}." if holders else ""))
+            self.warn.show("On battery: NVIDIA GPU switching off", body,
+                           actions={"keep": "Keep it on", "now": "Turn off now"},
+                           timeout_ms=self.auto_off_s * 1000, urgency="critical",
+                           on_action=self.countdown_answer)
+            self.countdown.start(self.auto_off_s * 1000)
+        elif on_ac and not was_ac and self.countdown.isActive():
+            self.countdown.stop()
+            self.warn.show("Charger back", "Keeping the NVIDIA GPU on.", timeout_ms=4000)
+
+    def countdown_answer(self, key: str):
+        if key == "keep" and self.countdown.isActive():
+            self.countdown.stop()
+            self.warn.show("Keeping the NVIDIA GPU on",
+                           "It stays on until you switch it off. Watch the battery.", timeout_ms=5000)
+        elif key == "now" and self.countdown.isActive():
+            self.countdown.stop()
+            self.auto_off_now()
+
+    def auto_off_now(self):
+        if self.status.get("on_ac") or self.status.get("state") == "off":
+            return
+        self.run("off", force=True)
+
+    # --- clicks and switching -------------------------------------------
     def on_click(self, reason):
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self.menu.popup(self.tray.geometry().center())
+        # Left-click. On Wayland a tray icon can't place its own menu, so show
+        # the state as a notification with a button instead.
+        if reason != QSystemTrayIcon.ActivationReason.Trigger:
+            return
+        state = self.status.get("state", "error")
+        if state == "error":
+            self.note.show("NVIDIA GPU", self.tray.toolTip(), timeout_ms=6000)
+            return
+        verb = "on" if state == "off" else "off"
+        self.note.show(f"NVIDIA GPU: {LABELS.get(state, state)}", self.detail.text(),
+                       actions={verb: f"Turn {verb}"}, timeout_ms=8000,
+                       on_action=lambda key: key == verb and self.run(verb))
 
     def toggle(self, force: bool = False):
+        self.run("on" if self.status.get("state") == "off" else "off", force)
+
+    def run(self, action: str, force: bool = False):
         if self.proc is not None:
             return
-        action = "on" if self.status.get("state") == "off" else "off"
         args = [action] + (["--force"] if force else [])
         self.status["state"] = "busy"
         self.show_state("busy")
@@ -146,9 +281,8 @@ class Tray:
         self.proc = None
         msg = out.splitlines()[-1] if out else ("done" if code == 0 else "failed")
         msg = msg.removeprefix("gpu-switch: ")
-        icon = (QSystemTrayIcon.MessageIcon.Information if code == 0
-                else QSystemTrayIcon.MessageIcon.Warning)
-        self.tray.showMessage(f"NVIDIA GPU {action}" + ("" if code == 0 else " failed"), msg, icon, 6000)
+        self.note.show(f"NVIDIA GPU {action}" + ("" if code == 0 else " failed"), msg,
+                       timeout_ms=6000, urgency="normal" if code == 0 else "critical")
         self.refresh()
 
 
@@ -157,6 +291,16 @@ def main():
     app.setApplicationName("gpu-switch-tray")
     app.setDesktopFileName("gpu-switch-tray")
     app.setQuitOnLastWindowClosed(False)
+
+    # One tray icon per user session.
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/gpu-switch-tray-{os.getuid()}"
+    os.makedirs(runtime, exist_ok=True)
+    lock = QLockFile(os.path.join(runtime, "gpu-switch-tray.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        print("gpu-switch-tray: already running", file=sys.stderr)
+        return 0
+
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("gpu-switch-tray: no system tray available", file=sys.stderr)
         return 1

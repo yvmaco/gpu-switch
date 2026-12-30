@@ -56,11 +56,20 @@ It should work on any laptop that has all of these:
 
 **It asks for a password only if you want it to.** Switching needs root, so `gpu-switch` re-runs itself through `pkexec`. With `--no-password`, members of the `wheel` group switch without a prompt (from the active local session only).
 
-**The tray icon** asks `gpu-switch status --json` every 3 seconds and calls `gpu-switch on/off` when you click. The tray and the command line always agree.
+**The tray icon** asks `gpu-switch status --json` every 3 seconds and calls `gpu-switch on/off` to switch, so the tray and the command line always agree.
 - **Green N:** on.
 - **Grey crossed-out N:** off, power cut.
 - **Orange:** half-way.
 - **Blue:** switching.
+- **Right-click:** a menu with the state, and a switch.
+- **Left-click:** a notification with the state and a "Turn on" or "Turn off" button. A tray icon can't place its own menu on Wayland, so a notification is the dependable choice.
+- **One copy only:** it runs once per login, and a second copy just exits.
+
+**Charger pulled while the GPU is on:** the tray shows a notification: *"Turning the NVIDIA GPU off in 30 s unless the charger is plugged back in"*. It has **Keep it on** and **Turn off now** buttons, and it names any programs that would be stopped.
+- Plug back in within 30 s and it cancels.
+- Otherwise it switches the GPU off, stopping whatever was using it.
+- That's for my battery, which can brown out when the GPU and CPU pull power together.
+- Change the delay with `--auto-off SECONDS` (`0` turns it off).
 
 ## Install
 
@@ -77,11 +86,12 @@ Options:
 | Option | What it does |
 |---|---|
 | `--no-password` | `wheel` members switch without a password prompt |
+| `--auto-off SECONDS` | how long the tray waits after the charger is pulled before switching the GPU off (default 30, `0` = never) |
 | `--refuse-on-battery` | `gpu-switch on` refuses on battery unless you add `--force`. I use this, because my battery can't take it. |
 | `--dgpu 0000:01:00 --port 0000:00:1c.0` | Give the NVIDIA slot and its PCIe port yourself. Needed only if the GPU is already hidden when you install. |
 | `--igpu 0000:00:02.0` | Give the integrated GPU's address yourself |
 
-Requirements: `bash`, `psmisc` (for `fuser`), `polkit`, `python-pyqt6` (tray only) and `nvidia-prime` (for `prime-run`).
+Requirements: `bash`, `psmisc` (for `fuser`), `polkit`, `python-pyqt6` and `libnotify` (`notify-send`, for the tray) and `nvidia-prime` (for `prime-run`).
 
 ## Use
 
@@ -130,7 +140,7 @@ This switches the GPU back on, removes every file the installer added, and tells
 |---|---|
 | `/usr/local/bin/gpu-switch` | the command |
 | `/usr/local/bin/gpu-switch-tray` | the tray icon |
-| `/etc/gpu-switch.conf` | the GPU's PCI slot, its port, and the battery setting |
+| `/etc/gpu-switch.conf` | the GPU's PCI slot, its port, and the battery settings |
 | `/etc/udev/rules.d/00-gpu-switch.rules` | keeps the GPU off at boot unless switched on; names the integrated GPU |
 | `/etc/modprobe.d/gpu-switch.conf` | `nvidia_drm modeset=1 fbdev=0` |
 | `/etc/environment.d/90-gpu-switch.conf` | `KWIN_DRM_DEVICES` |
