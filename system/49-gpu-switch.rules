@@ -1,0 +1,8 @@
+// gpu-switch: let members of "wheel" at the local, active session switch the
+// GPU without a password. Installed only with: ./install.sh --no-password
+polkit.addRule(function (action, subject) {
+    if (action.id == "io.github.yvmaco.gpu-switch" &&
+        subject.local && subject.active && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

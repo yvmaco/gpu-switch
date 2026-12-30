@@ -1,0 +1,8 @@
+# gpu-switch (https://github.com/yvmaco/gpu-switch)
+# Keep the NVIDIA GPU off the PCI bus unless it has been switched on, so it
+# stays powered off (D3cold) from boot. Switching on creates the flag file.
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="@DGPU_SLOT@.*", TEST!="/var/lib/gpu-switch/enabled", ATTR{remove}="1"
+# While it is on, let it runtime-suspend when idle.
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="@DGPU_SLOT@.*", TEST=="power/control", ATTR{power/control}="auto"
+# A colon-free name for the integrated GPU, for KWIN_DRM_DEVICES.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", KERNELS=="@IGPU@", SYMLINK+="dri/gpu-switch-igpu"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GPU switch
+Comment=Show and switch the NVIDIA GPU's power state
+Exec=/usr/local/bin/gpu-switch-tray
+Icon=video-display
+Terminal=false
+Categories=System;Settings;
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

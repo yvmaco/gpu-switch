@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""gpu-switch-tray: a system tray icon that shows whether the NVIDIA GPU is
+on or off, and switches it from the menu. It calls the gpu-switch command for
+everything, so the tray and the command line always agree."""
+
+import json
+import shutil
+import subprocess
+import sys
+
+from PyQt6.QtCore import QProcess, QRectF, Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+POLL_MS = 3000
+GPU_SWITCH = shutil.which("gpu-switch") or "/usr/local/bin/gpu-switch"
+
+COLOURS = {
+    "on": "#76b900",       # NVIDIA green: GPU powered and driver loaded
+    "off": "#7f8c8d",      # grey: GPU removed, power cut
+    "partial": "#e67e22",  # orange: half-way (driver or device missing)
+    "busy": "#3daee9",     # blue: switching
+    "error": "#da4453",    # red: gpu-switch failed or missing
+}
+
+
+def make_icon(state: str) -> QIcon:
+    icon = QIcon()
+    for size in (16, 22, 24, 32, 48, 64):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colour = QColor(COLOURS.get(state, COLOURS["error"]))
+        m = max(1, size // 16)
+        rect = QRectF(m, m, size - 2 * m, size - 2 * m)
+        if state == "off":
+            p.setPen(colour)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(colour)
+        p.drawRoundedRect(rect, size * 0.2, size * 0.2)
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(int(size * 0.62))
+        p.setFont(font)
+        p.setPen(QColor("#ffffff") if state != "off" else colour)
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "N")
+        if state == "off":  # strike-through: switched off
+            p.setPen(colour)
+            p.drawLine(int(rect.left()), int(rect.bottom()), int(rect.right()), int(rect.top()))
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+class Tray:
+    def __init__(self, app: QApplication):
+        self.app = app
+        self.icons = {s: make_icon(s) for s in COLOURS}
+        self.status: dict = {}
+        self.proc: QProcess | None = None
+
+        self.tray = QSystemTrayIcon(self.icons["busy"])
+        self.menu = QMenu()
+        self.title = QAction("NVIDIA GPU")
+        self.title.setEnabled(False)
+        self.detail = QAction("")
+        self.detail.setEnabled(False)
+        self.switch = QAction("Switch")
+        self.switch.triggered.connect(self.toggle)
+        self.force = QAction("Switch (stop programs using it)")
+        self.force.triggered.connect(lambda: self.toggle(force=True))
+        quit_action = QAction("Quit tray icon")
+        quit_action.triggered.connect(app.quit)
+        for a in (self.title, self.detail):
+            self.menu.addAction(a)
+        self.menu.addSeparator()
+        self.menu.addAction(self.switch)
+        self.menu.addAction(self.force)
+        self.menu.addSeparator()
+        self.menu.addAction(quit_action)
+        self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(self.on_click)
+        self.tray.show()
+
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(POLL_MS)
+        self.refresh()
+
+    def refresh(self):
+        if self.proc is not None:
+            return
+        try:
+            out = subprocess.run([GPU_SWITCH, "status", "--json"], capture_output=True,
+                                 text=True, timeout=5, check=True).stdout
+            self.status = json.loads(out)
+            state = self.status.get("state", "error")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+            self.status = {"error": str(e)}
+            state = "error"
+        self.show_state(state)
+
+    def show_state(self, state: str):
+        s = self.status
+        self.tray.setIcon(self.icons.get(state, self.icons["error"]))
+        if state == "error":
+            text = f"gpu-switch failed: {s.get('error', '?')}"
+            self.detail.setText(text[:80])
+            self.switch.setEnabled(False)
+            self.force.setVisible(False)
+            self.tray.setToolTip(text)
+            return
+        label = {"on": "On", "off": "Off", "partial": "Partly on", "busy": "Switching..."}[state]
+        holders = s.get("holders") or []
+        power = "AC" if s.get("on_ac") else "battery"
+        self.title.setText(f"NVIDIA GPU: {label}")
+        self.detail.setText(f"Port power {s.get('port_power', '?')}, on {power}"
+                            + (f", used by {', '.join(holders)}" if holders else ""))
+        self.switch.setText("Turn NVIDIA GPU off" if state != "off" else "Turn NVIDIA GPU on")
+        self.switch.setEnabled(state != "busy")
+        self.force.setVisible(state != "off" and bool(holders))
+        self.force.setEnabled(state != "busy")
+        self.tray.setToolTip(f"NVIDIA GPU: {label} ({s.get('port_power', '?')})")
+
+    def on_click(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.menu.popup(self.tray.geometry().center())
+
+    def toggle(self, force: bool = False):
+        if self.proc is not None:
+            return
+        action = "on" if self.status.get("state") == "off" else "off"
+        args = [action] + (["--force"] if force else [])
+        self.status["state"] = "busy"
+        self.show_state("busy")
+        self.proc = QProcess()
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.finished.connect(lambda code, _status: self.done(action, code))
+        self.proc.start(GPU_SWITCH, args)
+
+    def done(self, action: str, code: int):
+        out = bytes(self.proc.readAll()).decode(errors="replace").strip()
+        self.proc = None
+        msg = out.splitlines()[-1] if out else ("done" if code == 0 else "failed")
+        msg = msg.removeprefix("gpu-switch: ")
+        icon = (QSystemTrayIcon.MessageIcon.Information if code == 0
+                else QSystemTrayIcon.MessageIcon.Warning)
+        self.tray.showMessage(f"NVIDIA GPU {action}" + ("" if code == 0 else " failed"), msg, icon, 6000)
+        self.refresh()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("gpu-switch-tray")
+    app.setDesktopFileName("gpu-switch-tray")
+    app.setQuitOnLastWindowClosed(False)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("gpu-switch-tray: no system tray available", file=sys.stderr)
+        return 1
+    _tray = Tray(app)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

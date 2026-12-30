@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# gpu-switch: turn the NVIDIA GPU of an Optimus laptop fully on or off, live.
+#
+#   gpu-switch status [--json]   show the GPU's state
+#   gpu-switch on [--force]      power the GPU up and load the NVIDIA driver
+#   gpu-switch off [--force]     unload the driver and cut the GPU's power
+#   gpu-switch toggle [--force]  whichever of on/off is the opposite of now
+#
+# "off" removes the GPU from the PCI bus, so no driver can bind to it and its
+# PCIe port can drop into D3cold (power cut). "on" rescans the bus and loads
+# the driver again. The state is kept in /var/lib/gpu-switch/enabled, and a
+# udev rule applies it at boot.
+set -euo pipefail
+
+VERSION=1.0.0
+CONF=/etc/gpu-switch.conf
+FLAG=/var/lib/gpu-switch/enabled
+MODULES_LOAD=(nvidia nvidia_modeset nvidia_drm nvidia_uvm)
+MODULES_UNLOAD=(nvidia_uvm nvidia_drm nvidia_modeset nvidia)
+
+# Defaults, overridden by /etc/gpu-switch.conf (written by install.sh).
+DGPU_SLOT=""          # e.g. 0000:01:00 (all functions: .0 GPU, .1 audio)
+DGPU_PORT=""          # PCIe port above it, e.g. 0000:00:1c.0
+REFUSE_ON_BATTERY=no  # yes: "on" needs --force while on battery
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+die()  { echo "gpu-switch: $*" >&2; exit 1; }
+info() { echo "gpu-switch: $*"; }
+log()  { logger -t gpu-switch -- "$*" 2>/dev/null || true; }
+
+[ -n "$DGPU_SLOT" ] && [ -n "$DGPU_PORT" ] || die "not configured: run install.sh (missing DGPU_SLOT/DGPU_PORT in $CONF)"
+
+present()  { compgen -G "/sys/bus/pci/devices/${DGPU_SLOT}.*" >/dev/null; }
+loaded()   { [ -d /sys/module/nvidia ]; }
+on_ac() {
+  local s
+  for s in /sys/class/power_supply/*; do
+    [ "$(cat "$s/type" 2>/dev/null)" = Mains ] && [ "$(cat "$s/online" 2>/dev/null)" = 1 ] && return 0
+  done
+  # No mains supply listed at all (desktop): treat as AC.
+  compgen -G "/sys/class/power_supply/*/online" >/dev/null || return 0
+  return 1
+}
+port_power() { cat "/sys/bus/pci/devices/$DGPU_PORT/firmware_node/power_state" 2>/dev/null \
+               || cat "/sys/bus/pci/devices/$DGPU_PORT/power_state" 2>/dev/null || echo unknown; }
+
+state() {
+  if present && loaded; then echo on
+  elif ! present && ! loaded; then echo off
+  else echo partial
+  fi
+}
+
+# PIDs holding the NVIDIA device files open.
+holders() {
+  local f files=()
+  for f in /dev/nvidia* /dev/dri/by-path/pci-"${DGPU_SLOT}".0-card /dev/dri/by-path/pci-"${DGPU_SLOT}".0-render; do
+    [ -e "$f" ] && files+=("$f")
+  done
+  [ ${#files[@]} -gt 0 ] || return 0
+  fuser "${files[@]}" 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | sort -un || true
+}
+describe_pids() {
+  local p
+  local out=""
+  for p in "$@"; do out+="$(cat /proc/"$p"/comm 2>/dev/null || echo '?')($p), "; done
+  printf '%s' "${out%, }"
+}
+
+cmd_status() {
+  local s pids=() json=${1:-}
+  s=$(state)
+  mapfile -t pids < <(holders)
+  if [ "$json" = --json ]; then
+    local names="" p
+    for p in "${pids[@]}"; do names+="\"$(cat /proc/"$p"/comm 2>/dev/null || echo '?')($p)\","; done
+    printf '{"state":"%s","device_present":%s,"driver_loaded":%s,"port_power":"%s","on_ac":%s,"holders":[%s]}\n' \
+      "$s" "$(present && echo true || echo false)" "$(loaded && echo true || echo false)" \
+      "$(port_power)" "$(on_ac && echo true || echo false)" "${names%,}"
+    return
+  fi
+  echo "NVIDIA GPU:   $s"
+  echo "PCI device:   $(present && echo "present ($DGPU_SLOT)" || echo removed)"
+  echo "Driver:       $(loaded && echo loaded || echo 'not loaded')"
+  echo "Port power:   $(port_power) ($DGPU_PORT)"
+  echo "Power source: $(on_ac && echo AC || echo battery)"
+  [ ${#pids[@]} -gt 0 ] && echo "In use by:    $(describe_pids "${pids[@]}")"
+  return 0
+}
+
+need_root() {
+  [ "$(id -u)" = 0 ] && return 0
+  # Re-run through polkit (see the policy file) so one line is enough.
+  exec pkexec "$(readlink -f "$0")" "$@"
+}
+
+cmd_on() {
+  local force=${1:-}
+  [ "$(state)" = on ] && { info "already on"; return 0; }
+  if [ "$REFUSE_ON_BATTERY" = yes ] && ! on_ac && [ "$force" != --force ]; then
+    die "on battery: refusing to power the GPU up (REFUSE_ON_BATTERY=yes). Plug in, or use --force."
+  fi
+  mkdir -p "$(dirname "$FLAG")"; touch "$FLAG"
+  if ! present; then
+    echo 1 > /sys/bus/pci/rescan
+    local i; for i in $(seq 50); do present && break; sleep 0.1; done
+    present || die "GPU did not come back after a PCI rescan"
+  fi
+  udevadm settle -t 10 || true
+  local m; for m in "${MODULES_LOAD[@]}"; do modprobe "$m" || die "could not load $m (see: journalctl -k)"; done
+  log "on: GPU present, driver loaded"
+  info "on. Run programs on it with: prime-run <program>"
+}
+
+cmd_off() {
+  local force=${1:-} pids=() p
+  [ "$(state)" = off ] && { info "already off (port $(port_power))"; return 0; }
+  mapfile -t pids < <(holders)
+  if [ ${#pids[@]} -gt 0 ]; then
+    for p in "${pids[@]}"; do
+      case "$(cat /proc/"$p"/comm 2>/dev/null)" in
+        kwin_wayland*|Xorg|Xwayland|gnome-shell|sddm*)
+          die "the desktop itself is using the GPU ($(describe_pids "$p")). Log out and back in once so it picks up KWIN_DRM_DEVICES (set by install.sh), then try again." ;;
+      esac
+    done
+    if [ "$force" != --force ]; then
+      die "in use by: $(describe_pids "${pids[@]}"). Close them, or use --force to stop them."
+    fi
+    info "stopping: $(describe_pids "${pids[@]}")"
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    sleep 3
+    mapfile -t pids < <(holders)
+    [ ${#pids[@]} -gt 0 ] && kill -KILL "${pids[@]}" 2>/dev/null || true
+    sleep 0.5
+  fi
+  rm -f "$FLAG"
+  local m
+  for m in "${MODULES_UNLOAD[@]}"; do
+    if [ -d "/sys/module/$m" ]; then
+      modprobe -r "$m" 2>/dev/null || { touch "$FLAG"; die "could not unload $m: still in use (lsmod | grep nvidia)"; }
+    fi
+  done
+  local f
+  for f in /sys/bus/pci/devices/"${DGPU_SLOT}".*; do
+    [ -e "$f/remove" ] && echo 1 > "$f/remove"
+  done
+  local i; for i in $(seq 50); do [ "$(port_power)" = D3cold ] && break; sleep 0.1; done
+  log "off: driver unloaded, GPU removed, port $(port_power)"
+  info "off (port power: $(port_power))"
+}
+
+case "${1:-status}" in
+  status)  cmd_status "${2:-}" ;;
+  on)      need_root "$@"; cmd_on "${2:-}" ;;
+  off)     need_root "$@"; cmd_off "${2:-}" ;;
+  toggle)  need_root "$@"; if [ "$(state)" = off ]; then cmd_on "${2:-}"; else cmd_off "${2:-}"; fi ;;
+  -v|--version|version) echo "gpu-switch $VERSION" ;;
+  -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command '$1' (try: gpu-switch help)" ;;
+esac
